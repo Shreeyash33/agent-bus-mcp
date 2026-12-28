@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>agent-bus</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <!-- ============================================================
+       Sticky chrome: status top bar + error banner + view tabs.
+       Always visible so the health dot can never scroll away.
+       ============================================================ -->
+  <div class="chrome">
+
+    <header class="topbar">
+      <div class="brand">agent<span class="brand-accent">bus</span></div>
+
+      <!-- daemon / SSE health dot: green = SSE, yellow = reconnecting or polling, red = /api/health failed -->
+      <div class="health" id="health" title="daemon and SSE status">
+        <span class="dot yellow" id="health-dot"></span>
+        <span id="health-label">connecting&hellip;</span>
+      </div>
+
+      <!-- live counts -->
+      <div class="topstats">
+        <div class="topstat">
+          <span class="num" id="stat-online">&mdash;</span>
+          <span class="lbl">sessions online</span>
+        </div>
+        <div class="topstat">
+          <span class="num" id="stat-messages">&mdash;</span>
+          <span class="lbl">messages total</span>
+        </div>
+        <div class="topstat">
+          <span class="num" id="stat-unread">&mdash;</span>
+          <span class="lbl">unread <span id="unread-target"></span></span>
+        </div>
+      </div>
+
+      <!-- focus session: filters the Live feed and the History query, drives the unread counter -->
+      <div class="picker">
+        <label for="selected-session">focus session</label>
+        <select id="selected-session">
+          <option value="">&mdash; all sessions &mdash;</option>
+        </select>
+      </div>
+    </header>
+
+    <!-- non-blocking error banner (auto-clears when a request succeeds again) -->
+    <div class="error-banner" id="error-banner" hidden>
+      <span class="dot red"></span>
+      <span id="error-text">error</span>
+      <button type="button" id="error-dismiss" aria-label="dismiss error">&times;</button>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="views">
+      <button type="button" class="tab active" data-view="live" role="tab" aria-selected="true">Live</button>
+      <button type="button" class="tab" data-view="history" role="tab" aria-selected="false">History</button>
+      <button type="button" class="tab" data-view="sessions" role="tab" aria-selected="false">Sessions</button>
+    </nav>
+  </div>
+
+  <main>
+
+    <!-- ============================ 1. LIVE ============================ -->
+    <section class="view" id="view-live">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Live feed</h2>
+          <div class="chips" id="live-chips">
+            <span class="chip">pending <b id="chip-pending">&mdash;</b></span>
+            <span class="chip">read <b id="chip-read">&mdash;</b></span>
+            <span class="chip">acked <b id="chip-acked">&mdash;</b></span>
+          </div>
+        </div>
+        <!-- newest first; messages are prepended straight from SSE, no polling -->
+        <div class="feed" id="live-feed">
+          <div class="empty">Waiting for traffic&hellip;</div>
+        </div>
+      </div>
+
+      <div class="panel side">
+        <div class="panel-head">
+          <h2>Sessions</h2>
+          <span class="hint" id="live-session-hint"></span>
+        </div>
+        <ul class="session-list" id="live-sessions">
+          <li class="empty">No sessions registered yet.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- =========================== 2. HISTORY =========================== -->
+    <section class="view" id="view-history" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>History</h2>
+          <div class="mode-toggle" role="group" aria-label="history mode">
+            <button type="button" class="mini active" data-mode="table">Table</button>
+            <button type="button" class="mini" data-mode="conversation">Conversation</button>
+          </div>
+        </div>
+
+        <!-- table-mode filters -->
+        <div class="filters" id="table-filters">
+          <input type="search" id="f-q" placeholder="search text&hellip;" autocomplete="off">
+          <select id="f-from"><option value="">from: any</option></select>
+          <select id="f-to"><option value="">to: any</option></select>
+          <select id="f-status">
+            <option value="">status: any</option>
+            <option value="pending">pending</option>
+            <option value="read">read</option>
+            <option value="acked">acked</option>
+          </select>
+          <label class="date-field">from <input type="date" id="f-from-date"></label>
+          <label class="date-field">to <input type="date" id="f-to-date"></label>
+          <button type="button" class="mini" id="f-clear">Clear</button>
+          <span class="hint" id="focus-hint"></span>
+        </div>
+
+        <!-- conversation-mode selectors -->
+        <div class="filters" id="conv-filters" hidden>
+          <select id="conv-a"></select>
+          <span class="arrow" aria-hidden="true">&#8644;</span>
+          <select id="conv-b"></select>
+          <span class="hint">chronological, both directions</span>
+        </div>
+
+        <div class="table-wrap" id="history-table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th class="num-col">#</th>
+                <th>time</th>
+                <th>from</th>
+                <th>to</th>
+                <th>subject</th>
+                <th>status</th>
+              </tr>
+            </thead>
+            <tbody id="history-body"></tbody>
+          </table>
+          <div class="empty" id="history-empty">Loading&hellip;</div>
+        </div>
+
+        <!-- conversation bubbles -->
+        <div class="conversation" id="conversation-list" hidden></div>
+
+        <div class="panel-foot">
+          <button type="button" class="mini" id="load-more" hidden>Load more</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- =========================== 3. SESSIONS ========================== -->
+    <section class="view" id="view-sessions" hidden>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>All sessions</h2>
+          <span class="hint" id="sessions-hint"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>name</th>
+                <th>app</th>
+                <th>role</th>
+                <th>status</th>
+                <th>last seen</th>
+                <th class="num-col">sent</th>
+                <th class="num-col">received</th>
+              </tr>
+            </thead>
+            <tbody id="sessions-body"></tbody>
+          </table>
+        </div>
+        <div class="empty" id="sessions-empty" hidden>No sessions registered yet.</div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ====================== message detail modal ====================== -->
+  <div class="modal" id="detail" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="detail-head">
+      <button type="button" class="modal-x" id="detail-close" aria-label="close">&times;</button>
+      <h3 id="detail-head">message</h3>
+      <dl class="meta" id="detail-meta"></dl>
+      <pre class="detail-body" id="detail-body"></pre>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
