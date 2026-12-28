@@ -1,6 +1,6 @@
 @echo off
 title agent-bus daemon
-cd /d "%~dp0"
+cd /d "D:\projects\agent-bus"
 
 if not exist node_modules (
   echo Installing dependencies...
