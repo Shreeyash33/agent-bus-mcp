@@ -58,11 +58,25 @@ app.get('/api/stats', (_req, res) => {
 });
 
 app.post('/api/register', (req, res) => {
-  const { name, app, role } = req.body || {};
+  const { name, app, role, wake_session_id } = req.body || {};
   if (!name || typeof name !== 'string') return badRequest(res, 'name is required');
   if (!app || typeof app !== 'string') return badRequest(res, 'app is required');
+  if (
+    wake_session_id !== undefined &&
+    (typeof wake_session_id !== 'string' || !wake_session_id.trim())
+  ) {
+    return badRequest(res, 'wake_session_id must be a non-empty string');
+  }
   try {
-    res.json(bus.register({ name: name.trim(), app, role }));
+    res.json(
+      bus.register({
+        name: name.trim(),
+        app,
+        role,
+        wake_session_id:
+          typeof wake_session_id === 'string' ? wake_session_id : undefined,
+      })
+    );
   } catch (err) {
     if (!handleBusError(res, err)) throw err;
   }

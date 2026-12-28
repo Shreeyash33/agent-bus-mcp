@@ -48,6 +48,19 @@ CREATE INDEX IF NOT EXISTS idx_messages_from_session ON messages(from_session);
 CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
 `);
 
+// Additive migration: wake columns on sessions (PRAGMA-guarded so re-runs are
+// safe; never drops or recreates a table, existing data is preserved).
+const sessionColumns = db
+  .prepare('PRAGMA table_info(sessions)')
+  .all()
+  .map((c) => c.name);
+if (!sessionColumns.includes('wake_type')) {
+  db.exec('ALTER TABLE sessions ADD COLUMN wake_type TEXT');
+}
+if (!sessionColumns.includes('wake_ref')) {
+  db.exec('ALTER TABLE sessions ADD COLUMN wake_ref TEXT');
+}
+
 // ---------------------------------------------------------------------------
 // Prepared statements
 // ---------------------------------------------------------------------------
@@ -62,6 +75,7 @@ const stmts = {
   ),
   getSessionByName: db.prepare(`SELECT * FROM sessions WHERE name = ?`),
   touchSession: db.prepare(`UPDATE sessions SET last_seen = ? WHERE name = ?`),
+  setWake: db.prepare(`UPDATE sessions SET wake_type = ?, wake_ref = ? WHERE name = ?`),
   allSessions: db.prepare(`SELECT * FROM sessions ORDER BY last_seen DESC, id ASC`),
 
   insertMessage: db.prepare(
@@ -92,9 +106,6 @@ const stmts = {
   ),
 
   sessionsTotal: db.prepare(`SELECT COUNT(*) AS n FROM sessions`),
-  sessionsOnline: db.prepare(
-    `SELECT COUNT(*) AS n FROM sessions WHERE last_seen >= ?`
-  ),
   messagesTotal: db.prepare(`SELECT COUNT(*) AS n FROM messages`),
   statusCounts: db.prepare(
     `SELECT

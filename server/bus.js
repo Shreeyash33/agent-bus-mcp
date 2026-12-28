@@ -1,10 +1,12 @@
 // Core bus logic: register / send / inbox / wait / ack / history / stats.
-// Timestamps are ISO-8601 UTC. Online = last_seen within 60s.
+// Timestamps are ISO-8601 UTC. Online = last_seen within 60s OR an open MCP
+// connection bound to the session (see mcpBind/mcpRelease).
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { db, stmts, historyQuery } from './db.js';
+import { wake, isEnabled as wakeEnabled } from './opencode-wake.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -12,6 +14,9 @@ const ROOT = path.resolve(__dirname, '..');
 const ONLINE_WINDOW_MS = 60_000;
 const WAIT_POLL_MS = 500;
 const WAIT_MAX_S = 60;
+
+// Bus sessions with at least one open MCP transport connection (refcount).
+const openMcpBindings = new Map();
 
 const pkg = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')
@@ -31,11 +36,33 @@ export function setEmitter(fn) {
 // ---------------------------------------------------------------------------
 // Serialization
 // ---------------------------------------------------------------------------
-function onlineFlag(row) {
-  if (!row || !row.last_seen) return 0;
+/**
+ * A session is online if it was seen within the last 60s OR at least one MCP
+ * transport is currently bound to it (connection-based online status).
+ */
+export function isOnline(row) {
+  if (!row) return 0;
+  if ((openMcpBindings.get(row.name) || 0) > 0) return 1;
+  if (!row.last_seen) return 0;
   const t = Date.parse(row.last_seen);
   if (Number.isNaN(t)) return 0;
   return Date.now() - t <= ONLINE_WINDOW_MS ? 1 : 0;
+}
+
+/** An MCP transport bound to `busSessionName` connected (refcount +1). */
+export function mcpBind(busSessionName) {
+  const name = typeof busSessionName === 'string' ? busSessionName.trim() : '';
+  if (!name) return;
+  openMcpBindings.set(name, (openMcpBindings.get(name) || 0) + 1);
+}
+
+/** An MCP transport bound to `busSessionName` went away (refcount -1, floor 0). */
+export function mcpRelease(busSessionName) {
+  const name = typeof busSessionName === 'string' ? busSessionName.trim() : '';
+  if (!name) return;
+  const next = (openMcpBindings.get(name) || 0) - 1;
+  if (next > 0) openMcpBindings.set(name, next);
+  else openMcpBindings.delete(name);
 }
 
 function serializeSession(row) {
@@ -44,9 +71,11 @@ function serializeSession(row) {
     name: row.name,
     app: row.app,
     role: row.role ?? '',
-    online: onlineFlag(row),
+    online: isOnline(row),
     last_seen: row.last_seen,
     created_at: row.created_at,
+    wake_type: row.wake_type ?? null,
+    wake_ref: row.wake_ref ?? null,
   };
 }
 
@@ -83,18 +112,47 @@ export class BusError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// register: upsert by name, refresh last_seen
+// register: upsert by name, refresh last_seen; optional wake registration
 // ---------------------------------------------------------------------------
-export function register({ name, app, role }) {
+export function register({ name, app, role, wake_session_id }) {
   const n = String(name ?? '').trim();
   if (!n) throw new BusError(400, 'name is required');
   const a = String(app ?? '').trim() || 'other';
   const ts = now();
   stmts.insertSession.run(n, a, role ?? null, ts, ts);
+  // Wake: only opencode-app sessions can be woken, and only when requested.
+  // (MCP callers resolve explicit wake_session_id vs _meta before calling us.)
+  const wakeRef =
+    typeof wake_session_id === 'string' ? wake_session_id.trim() : '';
+  if (wakeRef && a === 'opencode') {
+    stmts.setWake.run('opencode', wakeRef, n);
+  }
   const row = stmts.getSessionByName.get(n);
   const session = serializeSession(row);
   emitter('session', { session });
   return session;
+}
+
+/**
+ * Auto-capture: record the OpenCode session id a bus session was last called
+ * from (from MCP request _meta["ai.opencode/sessionID"]). Only applies to
+ * sessions registered with app === 'opencode'; no-op otherwise.
+ */
+export function autoSetWake(busSessionName, opencodeSessionId) {
+  if (typeof opencodeSessionId !== 'string' || !opencodeSessionId.trim()) {
+    return false;
+  }
+  const n = String(busSessionName ?? '').trim();
+  if (!n) return false;
+  const row = stmts.getSessionByName.get(n);
+  if (!row || row.app !== 'opencode') return false;
+  const ref = opencodeSessionId.trim();
+  if (row.wake_type === 'opencode' && row.wake_ref === ref) return false;
+  stmts.setWake.run('opencode', ref, n);
+  emitter('session', {
+    session: serializeSession(stmts.getSessionByName.get(n)),
+  });
+  return true;
 }
 
 function touch(name) {
@@ -125,7 +183,45 @@ export function send({ from, to, subject, body }) {
   const row = stmts.getMessageById.get(info.lastInsertRowid);
   const message = serializeMessage(row);
   emitter('message', { message });
+  // Fire-and-forget: a failed/disabled wake must never fail the send.
+  maybeWake(target, from, subject, to);
   return message;
+}
+
+// Wake the target's OpenCode session so it starts a real turn and reads its
+// inbox. Never throws; result is logged.
+function maybeWake(target, from, subject, to) {
+  if (!target || target.wake_type !== 'opencode' || !target.wake_ref) return;
+  const ref = target.wake_ref;
+  if (!wakeEnabled()) {
+    console.log(`[agent-bus] wake skipped (${to}): OPENCODE_WAKE=0`);
+    return;
+  }
+  const text =
+    `Agent bus: new message from ${from}` +
+    `${subject ? ` ("${subject}")` : ''}. ` +
+    `Read your inbox with bus_inbox (session: "${to}"), act on it, and reply with bus_send.`;
+  Promise.resolve()
+    .then(() => wake(ref, text))
+    .then((r) => {
+      if (r && r.ok) {
+        console.log(
+          `[agent-bus] wake ok → opencode session ${ref} (HTTP ${r.status}) for ${to}`
+        );
+      } else {
+        const reason = r ? r.status : 'unknown';
+        console.warn(
+          `[agent-bus] wake failed → opencode session ${ref} for ${to}: ${reason} (message still delivered)`
+        );
+      }
+    })
+    .catch((err) => {
+      console.warn(
+        `[agent-bus] wake failed → opencode session ${ref} for ${to}: ${
+          (err && err.message) || err
+        } (message still delivered)`
+      );
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -229,8 +325,9 @@ export function sessions() {
 
 export function stats() {
   const sessionsTotal = stmts.sessionsTotal.get().n;
-  const cutoff = new Date(Date.now() - ONLINE_WINDOW_MS).toISOString();
-  const sessionsOnline = stmts.sessionsOnline.get(cutoff).n;
+  const allRows = stmts.allSessions.all();
+  let sessionsOnline = 0;
+  for (const row of allRows) sessionsOnline += isOnline(row);
   const messagesTotal = stmts.messagesTotal.get().n;
   const counts = stmts.statusCounts.get();
   const byApp = {};
@@ -249,10 +346,9 @@ export function stats() {
 }
 
 export function onlineNames() {
-  const cutoff = new Date(Date.now() - ONLINE_WINDOW_MS).toISOString();
   return stmts.allSessions
     .all()
-    .filter((r) => r.last_seen && r.last_seen >= cutoff)
+    .filter((r) => isOnline(r))
     .map((r) => r.name);
 }
 

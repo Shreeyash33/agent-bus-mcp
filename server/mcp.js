@@ -11,11 +11,52 @@ import * as bus from './bus.js';
 const IDLE_MS = 30 * 60_000; // close sessions idle for 30 min
 const MAX_SESSIONS = 100;
 
+// OpenCode attaches its session id to every tool call in request _meta.
+const OPENCODE_SESSION_META = 'ai.opencode/sessionID';
+
 /** sessions: Map<sessionId, { transport, server, open, lastActive }> */
 const sessions = new Map();
 
+/** Bound bus session per MCP transport: Map<mcp-session-id, busSessionName> */
+const transportBindings = new Map();
+
 function json(payload) {
   return { content: [{ type: 'text', text: JSON.stringify(payload) }] };
+}
+
+// --- MCP-connection binding (connection-based online status) ----------------
+
+/** OpenCode session id from a tool call's request _meta, or null. */
+function metaSessionId(extra) {
+  const meta = extra && extra._meta;
+  const value = meta ? meta[OPENCODE_SESSION_META] : undefined;
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** Bind this MCP transport to a bus session (releasing any previous one). */
+function bindTransport(extra, busSessionName) {
+  const transportId = extra && extra.sessionId;
+  const name =
+    typeof busSessionName === 'string' ? busSessionName.trim() : '';
+  if (!transportId || !name) return;
+  const previous = transportBindings.get(transportId);
+  if (previous === name) return;
+  if (previous) bus.mcpRelease(previous);
+  transportBindings.set(transportId, name);
+  bus.mcpBind(name);
+}
+
+/** Release the binding of a transport that is going away (idempotent). */
+function releaseTransport(transportId) {
+  if (!transportId || !transportBindings.has(transportId)) return;
+  bus.mcpRelease(transportBindings.get(transportId));
+  transportBindings.delete(transportId);
+}
+
+/** Auto-capture the OpenCode session id for wake (no-op without _meta). */
+function autoWake(extra, busSessionName) {
+  const opencodeSessionId = metaSessionId(extra);
+  if (opencodeSessionId) bus.autoSetWake(busSessionName, opencodeSessionId);
 }
 
 // Tool errors are returned as MCP tool errors, never thrown crashes.
@@ -41,11 +82,21 @@ function createServer() {
         name: z.string().describe('Session identifier, e.g. opencode-main'),
         app: z.string().describe('App kind: opencode, kilo, other'),
         role: z.string().optional().describe('Free-form role, e.g. tester, coder'),
+        wake_session_id: z
+          .string()
+          .optional()
+          .describe(
+            'OpenCode session id to wake when a message arrives (app must be opencode). ' +
+              'Defaults to the ai.opencode/sessionID request _meta when sent by OpenCode.'
+          ),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const session = bus.register(args);
+        bindTransport(extra, args.name);
+        // Explicit wake_session_id wins over the _meta auto-capture.
+        const wakeSessionId = args.wake_session_id ?? metaSessionId(extra) ?? undefined;
+        const session = bus.register({ ...args, wake_session_id: wakeSessionId });
         return json({ session, pending: bus.pendingCount(session.name) });
       } catch (err) {
         return toolError(err);
@@ -65,8 +116,10 @@ function createServer() {
         body: z.string().describe('Message body'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        bindTransport(extra, args.from);
+        autoWake(extra, args.from);
         return json({ ok: true, message: bus.send(args) });
       } catch (err) {
         return toolError(err);
@@ -88,8 +141,10 @@ function createServer() {
         limit: z.number().int().optional().describe('Max messages, default 100'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        bindTransport(extra, args.session);
+        autoWake(extra, args.session);
         const messages = bus.inbox({
           session: args.session,
           unread: args.unread_only === true,
@@ -115,8 +170,10 @@ function createServer() {
           .describe('Timeout in seconds, default 30, max 60'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        bindTransport(extra, args.session);
+        autoWake(extra, args.session);
         const message = await bus.wait(args.session, args.timeout_s);
         return json({ message });
       } catch (err) {
@@ -134,8 +191,10 @@ function createServer() {
         ids: z.array(z.number().int()).describe('Message ids to ack'),
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
+        bindTransport(extra, args.session);
+        autoWake(extra, args.session);
         return json({ acked: bus.ack(args) });
       } catch (err) {
         return toolError(err);
@@ -179,6 +238,7 @@ function ensureSweeper() {
     for (const [id, s] of sessions) {
       if (s.open === 0 && s.lastActive < cutoff) {
         sessions.delete(id);
+        releaseTransport(id); // release the online binding BEFORE disposing
         s.transport.close().catch(() => {});
         s.server.close().catch(() => {});
       }
@@ -226,7 +286,10 @@ async function postHandler(req, res) {
       });
       transport.onclose = () => {
         const sid = transport.sessionId;
-        if (sid && sessions.has(sid)) sessions.delete(sid);
+        if (sid) {
+          releaseTransport(sid); // HTTP DELETE / transport close
+          if (sessions.has(sid)) sessions.delete(sid);
+        }
       };
       // Connect BEFORE handling the request so responses flow back.
       await server.connect(transport);
@@ -302,11 +365,16 @@ export async function closeMcp() {
   }
   for (const [id, s] of sessions) {
     sessions.delete(id);
+    releaseTransport(id);
     try {
       await s.transport.close();
       await s.server.close();
     } catch {
       /* best effort */
     }
+  }
+  // Drain any binding whose transport is no longer tracked (never leak).
+  for (const transportId of [...transportBindings.keys()]) {
+    releaseTransport(transportId);
   }
 }

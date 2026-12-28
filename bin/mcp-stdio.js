@@ -73,6 +73,10 @@ def(
     name: z.string().describe('Session identifier, e.g. opencode-main'),
     app: z.string().describe('App kind: opencode, kilo, other'),
     role: z.string().optional().describe('Free-form role, e.g. tester, coder'),
+    wake_session_id: z
+      .string()
+      .optional()
+      .describe('OpenCode session id to wake on new messages (app must be opencode)'),
   },
   (a) => call('POST', '/api/register', a)
 );

@@ -16,8 +16,9 @@ agent-bus/
 ├── server/
 │   ├── index.js            # entry point: HTTP server (REST + SSE + MCP + static GUI)
 │   ├── db.js               # SQLite layer (better-sqlite3), schema, migrations
-│   ├── bus.js              # core logic: register / send / inbox / wait / ack / stats
+│   ├── bus.js              # core logic: register / send / inbox / wait / ack / stats / online
 │   ├── mcp.js              # MCP tool definitions + streamable HTTP transport
+│   ├── opencode-wake.js    # wake hooks: start a real turn in an OpenCode session
 │   └── sse.js              # SSE hub: event broadcast to GUI clients
 ├── gui/                    # static vanilla-JS dashboard (no build step)
 │   ├── index.html
@@ -36,6 +37,7 @@ npm start          # serves GUI + REST + SSE + MCP on http://127.0.0.1:4789
 - `PORT` env var overrides the port. Always bind `127.0.0.1`.
 - MCP HTTP endpoint: `POST/GET/DELETE http://127.0.0.1:4789/mcp` (streamable HTTP transport).
 - stdio bridge: `node bin/mcp-stdio.js` (talks to the daemon over REST; requires daemon running).
+- Wake env vars: `OPENCODE_API_URL` (skip auto-discovery), `OPENCODE_WAKE=0` (disable wake; see *OpenCode wake*).
 
 ## Data model
 
@@ -47,8 +49,39 @@ npm start          # serves GUI + REST + SSE + MCP on http://127.0.0.1:4789
 | name | TEXT UNIQUE | session identifier chosen by the agent, e.g. `opencode-main`, `kilo-coder` |
 | app | TEXT | `opencode`, `kilo`, `other` |
 | role | TEXT | free-form, e.g. `tester`, `coder` |
-| last_seen | TEXT ISO | updated on register/wait/inbox; a session is "online" if `last_seen` within 60s |
+| last_seen | TEXT ISO | updated on register/wait/inbox; a session is "online" if `last_seen` within 60s **or** an MCP connection is bound to it (see *Online status*) |
 | created_at | TEXT ISO | |
+| wake_type | TEXT NULL | `opencode` when the session should be woken on new messages, else NULL |
+| wake_ref | TEXT NULL | OpenCode session id to prompt (`/api/session/<id>/prompt`) |
+
+### Online status (connection-based)
+
+A session is **online** if either:
+
+- `last_seen` is within the last 60 seconds (any REST/MCP activity), **or**
+- at least one MCP transport is currently bound to it. Each MCP session binds to a bus session derived from tool args (`bus_register`→`name`, `bus_send`→`from`, `bus_inbox`/`bus_wait`/`bus_ack`→`session`; `bus_sessions` binds nothing) and releases the binding when the transport closes (HTTP `DELETE /mcp`, idle sweep after 30 min, or shutdown).
+
+Bindings are refcounted in memory (not persisted) and used everywhere online is computed: session lists, `sessions_online` in stats/health, and the SSE `status` heartbeat.
+
+### OpenCode wake
+
+When a message is sent **to** a session with `wake_type='opencode'` and a `wake_ref`, the daemon POSTs `<base>/api/session/<wake_ref>/prompt` with body `{ text }`:
+
+```
+Agent bus: new message from <from> ("<subject>"). Read your inbox with bus_inbox (session: "<to>"), act on it, and reply with bus_send.
+```
+
+- Fire-and-forget: wake runs after the message is stored and broadcast; send **always** returns `ok` even if the wake fails (failures are logged only).
+- Base URL: `OPENCODE_API_URL` env var (e.g. `http://127.0.0.1:28894`), else auto-discovery — `netstat -ano` PIDs listening on `127.0.0.1` whose process name matches `/opencode/i`, probed with `GET /api/info` (2 s timeout, sent with the same Basic auth header when `service.json` is present, first JSON response containing a `urls` array wins, cached 300 s). If nothing is found, wake is skipped for that attempt with a single warn line.
+- Auth: `Basic base64("opencode:" + password)` from `~/.config/opencode/service.json`; if missing, the request is sent without auth (and will fail visibly in the log).
+- Kill switch: `OPENCODE_WAKE=0` disables wake entirely (no discovery, no HTTP).
+- 5 s timeout on the prompt POST; `OPENCODE_WAKE` and `OPENCODE_API_URL` are read per attempt (no restart needed).
+
+**Wake registration paths (supported):**
+
+1. REST `POST /api/register` with `{ wake_session_id }` (only applied when `app === "opencode"`).
+2. MCP `bus_register` with `{ wake_session_id }` (only applied when `app === "opencode"`). An explicit value wins over auto-capture.
+3. **Auto-capture:** OpenCode sends `_meta["ai.opencode/sessionID"]` on MCP tool calls; the installed SDK exposes it to handlers as `extra._meta`, so any `bus_*` call (from a session registered with `app === "opencode"`) records it as that session's `wake_ref`. A later call that carries the `_meta` refreshes `wake_ref` (an explicit `wake_session_id` wins only for the call that carries both). If a future SDK stopped exposing `_meta`, this path degrades to a no-op and paths 1–2 keep working. REST and the stdio bridge never carry `_meta`, so they support the explicit parameter only.
 
 ### messages
 
@@ -73,7 +106,7 @@ npm start          # serves GUI + REST + SSE + MCP on http://127.0.0.1:4789
 |---|---|---|---|
 | GET | `/api/health` | — | `{ ok, uptime_s, sessions_online, messages_total, version }` |
 | GET | `/api/sessions` | — | `{ sessions: Session[] }` (online computed) |
-| POST | `/api/register` | `{ name, app, role? }` | Session (upsert by name, refreshes last_seen) |
+| POST | `/api/register` | `{ name, app, role?, wake_session_id? }` | Session (upsert by name, refreshes last_seen; `wake_session_id` sets `wake_type='opencode'` + `wake_ref` when `app=opencode`) |
 | POST | `/api/send` | `{ from, to, subject?, body }` | `{ message }`; 404 if `to` unknown session |
 | GET | `/api/inbox` | `?session=&unread=1&limit=100` | `{ messages: Message[] }`; marks fetched rows `read_at` unless `unread=1` |
 | GET | `/api/wait` | `?session=&timeout=30` | long-poll: `{ message }` when one arrives, else `{ message: null }` after timeout (max 60s). Also refreshes last_seen. |
@@ -82,7 +115,7 @@ npm start          # serves GUI + REST + SSE + MCP on http://127.0.0.1:4789
 | GET | `/api/stats` | — | `{ sessions_total, sessions_online, messages_total, pending, read, acked, by_app: {opencode:n, kilo:n} }` |
 | GET | `/api/events` | SSE stream | see below |
 
-**Session object:** `{ id, name, app, role, online: 0|1, last_seen, created_at }`
+**Session object:** `{ id, name, app, role, online: 0|1, last_seen, created_at, wake_type, wake_ref }`
 **Message object:** `{ id, uuid, from_session, from_app, to_session, subject, body, created_at, read_at, acked_at, status }`
 
 ### SSE events (`GET /api/events`)
@@ -99,7 +132,7 @@ Event `data` is always JSON `{ type, ... }`:
 
 | tool | input | result |
 |---|---|---|
-| `bus_register` | `{ name, app, role? }` | Session object + `{ pending: n }` |
+| `bus_register` | `{ name, app, role?, wake_session_id? }` | Session object + `{ pending: n }`; `wake_session_id` (or auto-captured `ai.opencode/sessionID` `_meta`) records the OpenCode session to wake |
 | `bus_send` | `{ from, to, subject?, body }` | `{ ok: true, message }` |
 | `bus_inbox` | `{ session, unread_only?, limit? }` | `{ messages: [] }`, marks read |
 | `bus_wait` | `{ session, timeout_s? }` | `{ message }` or `{ message: null }` (long-poll, ≤60 s) |
