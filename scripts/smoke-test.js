@@ -1,5 +1,6 @@
 // Smoke test for agent-bus: REST + SSE + MCP handshake.
 // Usage: node scripts/smoke-test.js   (server must be running on PORT, default 4789)
+import { wakeMode } from '../server/opencode-wake.js';
 const BASE = `http://127.0.0.1:${process.env.PORT || 4789}`;
 
 let failures = 0;
@@ -195,71 +196,84 @@ try {
 
 // --- schedules: validation, pause/resume, a real fire, delete ---------------
 // Proves the "agents ping each other on an interval without the user" feature.
-try {
-  await j("POST", "/api/register", { name: "sched-src", app: "opencode", role: "tester" });
-  await j("POST", "/api/register", { name: "sched-dst", app: "kilo", role: "tester" });
+// Always deletes the schedule it creates (finally) so re-runs never clutter the DB.
+{
+  let sid = null;
+  let deleted = false;
+  try {
+    await j("POST", "/api/register", { name: "sched-src", app: "opencode", role: "tester" });
+    await j("POST", "/api/register", { name: "sched-dst", app: "kilo", role: "tester" });
 
-  const badTarget = await j("POST", "/api/schedules",
-    { from: "sched-src", to: "no-such-session", body: "x", every_seconds: 60 });
-  check("schedule rejects unknown target", badTarget.status === 404, JSON.stringify(badTarget));
+    const badTarget = await j("POST", "/api/schedules",
+      { from: "sched-src", to: "no-such-session", body: "x", every_seconds: 60 });
+    check("schedule rejects unknown target", badTarget.status === 404, JSON.stringify(badTarget));
 
-  const badIv = await j("POST", "/api/schedules",
-    { from: "sched-src", to: "sched-dst", body: "x", every_seconds: 1 });
-  check("schedule enforces minimum interval", badIv.status === 400, JSON.stringify(badIv));
+    const badIv = await j("POST", "/api/schedules",
+      { from: "sched-src", to: "sched-dst", body: "x", every_seconds: 1 });
+    check("schedule enforces minimum interval", badIv.status === 400, JSON.stringify(badIv));
 
-  const created = await j("POST", "/api/schedules", {
-    from: "sched-src", to: "sched-dst", subject: "ping",
-    body: `scheduled ping ${RUN}`, every_seconds: 10,
-  });
-  const sid = created.data?.schedule?.id;
-  check("schedule created", created.status === 200 && sid > 0, JSON.stringify(created));
+    const created = await j("POST", "/api/schedules", {
+      from: "sched-src", to: "sched-dst", subject: "ping",
+      body: `scheduled ping ${RUN}`, every_seconds: 10,
+    });
+    sid = created.data?.schedule?.id;
+    check("schedule created", created.status === 200 && sid > 0, JSON.stringify(created));
 
-  const listed = await j("GET", "/api/schedules");
-  check("schedule listed",
-    listed.status === 200 && listed.data?.schedules?.some((s) => s.id === sid),
-    JSON.stringify(listed));
+    const listed = await j("GET", "/api/schedules");
+    check("schedule listed",
+      listed.status === 200 && listed.data?.schedules?.some((s) => s.id === sid),
+      JSON.stringify(listed));
 
-  const mcpList = await mcpCall("bus_schedule", { action: "list" });
-  check("MCP bus_schedule list", mcpList.includes("schedules"), mcpList.slice(0, 200));
+    const mcpList = await mcpCall("bus_schedule", { action: "list" });
+    check("MCP bus_schedule list", mcpList.includes("schedules"), mcpList.slice(0, 200));
 
-  // Pause, then wait past the interval: it must NOT fire while paused.
-  const paused = await j("PATCH", `/api/schedules/${sid}`, { enabled: false });
-  check("schedule pause", paused.status === 200 && paused.data?.schedule?.enabled === false,
-    JSON.stringify(paused));
+    // Pause, then wait past the interval: it must NOT fire while paused.
+    const paused = await j("PATCH", `/api/schedules/${sid}`, { enabled: false });
+    check("schedule pause", paused.status === 200 && paused.data?.schedule?.enabled === false,
+      JSON.stringify(paused));
 
-  const dstInbox = async () =>
-    (await j("GET", "/api/inbox?session=sched-dst&unread=1")).data?.messages || [];
-  const seenPing = async () => (await dstInbox()).some((m) => m.body === `scheduled ping ${RUN}`);
+    const dstInbox = async () =>
+      (await j("GET", "/api/inbox?session=sched-dst&unread=1")).data?.messages || [];
+    const seenPing = async () => (await dstInbox()).some((m) => m.body === `scheduled ping ${RUN}`);
 
-  await new Promise((r) => setTimeout(r, 11000));
-  check("paused schedule does not fire", !(await seenPing()), "a ping arrived while paused");
+    await new Promise((r) => setTimeout(r, 11000));
+    check("paused schedule does not fire", !(await seenPing()), "a ping arrived while paused");
 
-  // Resume: next_at is already in the past, so it must fire within a tick or two.
-  const resumed = await j("PATCH", `/api/schedules/${sid}`, { enabled: true });
-  check("schedule resume", resumed.status === 200 && resumed.data?.schedule?.enabled === true,
-    JSON.stringify(resumed));
+    // Resume: next_at is already in the past, so it must fire within a tick or two.
+    const resumed = await j("PATCH", `/api/schedules/${sid}`, { enabled: true });
+    check("schedule resume", resumed.status === 200 && resumed.data?.schedule?.enabled === true,
+      JSON.stringify(resumed));
 
-  let fired = false;
-  const deadline = Date.now() + 6000;
-  while (Date.now() < deadline && !fired) {
-    await new Promise((r) => setTimeout(r, 500));
-    fired = await seenPing();
+    let fired = false;
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline && !fired) {
+      await new Promise((r) => setTimeout(r, 500));
+      fired = await seenPing();
+    }
+    check("scheduled message delivered", fired, "no ping arrived within 6s of resume");
+
+    // The MCP tool can pause/delete it too.
+    const mcpPause = await mcpCall("bus_schedule", { action: "pause", id: sid });
+    check("MCP bus_schedule pause", mcpPause.includes('"enabled":false'), mcpPause.slice(0, 200));
+
+    const del = await j("DELETE", `/api/schedules/${sid}`);
+    deleted = true;
+    check("schedule deleted", del.status === 200 && del.data?.deleted === true, JSON.stringify(del));
+
+    const after = await j("GET", "/api/schedules");
+    check("schedule gone after delete",
+      !after.data?.schedules?.some((s) => s.id === sid), JSON.stringify(after));
+  } catch (e) {
+    check("schedules", false, String(e));
+  } finally {
+    if (sid && !deleted) {
+      try { await j("DELETE", `/api/schedules/${sid}`); } catch { /* best-effort cleanup */ }
+    }
   }
-  check("scheduled message delivered", fired, "no ping arrived within 6s of resume");
-
-  // The MCP tool can pause/delete it too.
-  const mcpPause = await mcpCall("bus_schedule", { action: "pause", id: sid });
-  check("MCP bus_schedule pause", mcpPause.includes('"enabled":false'), mcpPause.slice(0, 200));
-
-  const del = await j("DELETE", `/api/schedules/${sid}`);
-  check("schedule deleted", del.status === 200 && del.data?.deleted === true, JSON.stringify(del));
-
-  const after = await j("GET", "/api/schedules");
-  check("schedule gone after delete",
-    !after.data?.schedules?.some((s) => s.id === sid), JSON.stringify(after));
-} catch (e) {
-  check("schedules", false, String(e));
 }
+
+// --- wake mode default: OPENCODE_WAKE_MODE (queue|steer), default queue ---
+check("wake mode default is queue", wakeMode() === 'queue', `got ${wakeMode()}`);
 
 console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILURE(S)`);
 process.exit(failures === 0 ? 0 : 1);

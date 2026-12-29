@@ -31,14 +31,14 @@ agent-bus/
 ## Running
 
 ```sh
-npm install
-npm start          # serves GUI + REST + SSE + MCP on http://127.0.0.1:4789
+node server/index.js   # serves GUI + REST + SSE + MCP on http://127.0.0.1:4789
 ```
 
 - `PORT` env var overrides the port. Always bind `127.0.0.1`.
+- On this machine `npm.ps1` is blocked by execution policy — run `node <file>` directly, never `npm <cmd>`.
 - MCP HTTP endpoint: `POST/GET/DELETE http://127.0.0.1:4789/mcp` (streamable HTTP transport).
 - stdio bridge: `node bin/mcp-stdio.js` (talks to the daemon over REST; requires daemon running).
-- Wake env vars: `OPENCODE_API_URL` (skip auto-discovery), `OPENCODE_WAKE=0` (disable wake; see *OpenCode wake*), `KILO_API_URL` / `KILO_WAKE=0` (same for Kilo; see *Kilo wake*).
+- Wake env vars: `OPENCODE_API_URL` (skip auto-discovery), `OPENCODE_WAKE_MODE=queue|steer` (delivery mode, default `queue` — see *OpenCode wake*), `OPENCODE_WAKE=0` (disable wake), `KILO_API_URL` / `KILO_WAKE=0` (same for Kilo; see *Kilo wake*).
 - For Kilo wake with no env vars: run `kilo daemon start` once — the bus reads `~/.local/state/kilo/daemon.json` for the URL and password.
 
 ## Data model
@@ -67,17 +67,20 @@ Bindings are refcounted in memory (not persisted) and used everywhere online is 
 
 ### OpenCode wake
 
-When a message is sent **to** a session with `wake_type='opencode'` and a `wake_ref`, the daemon POSTs `<base>/api/session/<wake_ref>/prompt` with body `{ text }`:
+When a message is sent **to** a session with `wake_type='opencode'` and a `wake_ref`, the daemon POSTs `<base>/api/session/<wake_ref>/prompt` with body:
 
 ```
-Agent bus: new message from <from> ("<subject>"). Read your inbox with bus_inbox (session: "<to>"), act on it, and reply with bus_send.
+{ "text": "...", "delivery": "queue" }
 ```
+
+Agent bus: new message from <from> ("<subject>"). Read your inbox with bus_inbox (session: "<to>"), act on it, and reply with bus_send.
 
 - Fire-and-forget: wake runs after the message is stored and broadcast; send **always** returns `ok` even if the wake fails (failures are logged only).
+- Delivery mode: `OPENCODE_WAKE_MODE=queue` (default) waits for the agent's current turn to finish before injecting; `steer` injects immediately and can interrupt a running task. Default is `queue` so a busy agent is never interrupted. Read per attempt (no restart needed).
 - Base URL: `OPENCODE_API_URL` env var (e.g. `http://127.0.0.1:28894`), else auto-discovery — `netstat -ano` PIDs listening on `127.0.0.1` whose process name matches `/opencode/i`, probed with `GET /api/info` (2 s timeout, sent with the same Basic auth header when `service.json` is present, first JSON response containing a `urls` array wins, cached 300 s). If nothing is found, wake is skipped for that attempt with a single warn line.
 - Auth: `Basic base64("opencode:" + password)` from `~/.config/opencode/service.json`; if missing, the request is sent without auth (and will fail visibly in the log).
 - Kill switch: `OPENCODE_WAKE=0` disables wake entirely (no discovery, no HTTP).
-- 5 s timeout on the prompt POST; `OPENCODE_WAKE` and `OPENCODE_API_URL` are read per attempt (no restart needed).
+- 5 s timeout on the prompt POST; `OPENCODE_WAKE`, `OPENCODE_WAKE_MODE` and `OPENCODE_API_URL` are read per attempt (no restart needed).
 
 **Wake registration paths (supported):**
 
@@ -205,7 +208,7 @@ All tools return errors as MCP tool errors (message string), not crashes.
   1. **Live** — streaming feed of messages as they happen (newest on top), sessions list with online badges.
   2. **History** — filterable table (search text, from, to, status, date range), click a message to see full body; "conversation view" grouping messages between two sessions in order.
   3. **Sessions** — all known sessions, app, role, online status, last seen, message counts.
-  4. **Schedules** — recurring pings: id, from, to, subject, interval, countdown to next fire, fire count, active/paused badge, and **pause / resume / delete** buttons. - **Schedules** — recurring pings: id, from, to, subject, interval, countdown to next fire, fire count, active/paused badge, and **pause / resume / delete** buttons. Rows update live from the SSE `schedule` event; the countdown refreshes on the 5 s health tick. Schedule *creation* is via MCP `bus_schedule` (action create) or `POST /api/schedules`; the GUI has no create form (intentional — keeps the dashboard read/control-only).
+  4. **Schedules** — recurring pings: id, from, to, subject, interval, countdown to next fire, fire count, active/paused badge, and **pause / resume / delete** buttons. Rows update live from the SSE `schedule` event; the countdown refreshes on the 5 s health tick. Schedule *creation* is via MCP `bus_schedule` (action create) or `POST /api/schedules`; the GUI has no create form (intentional — keeps the dashboard read/control-only).
 - Vanilla HTML/CSS/JS only — no frameworks, no build step.
 - Dark theme, readable monospace for message bodies.
 

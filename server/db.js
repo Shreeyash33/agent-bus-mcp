@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 export const DATA_DIR = path.join(ROOT, 'data');
-export const DB_PATH = path.join(DATA_DIR, 'agent-bus.db');
+// Allow a temp/alternate DB (e.g. for test runs) via AGENT_BUS_DB_PATH.
+export const DB_PATH = process.env.AGENT_BUS_DB_PATH || path.join(DATA_DIR, 'agent-bus.db');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
 const db = new Database(DB_PATH);
 db.pragma('journal_mode = WAL');
