@@ -152,6 +152,49 @@ app.get('/api/messages', (req, res) => {
   }
 });
 
+// --- schedules (recurring pings between sessions) ---
+app.get('/api/schedules', (_req, res) => {
+  res.json({ schedules: bus.schedules() });
+});
+
+app.post('/api/schedules', (req, res) => {
+  const { from, to, subject, body, every_seconds } = req.body || {};
+  if (!from || typeof from !== 'string') return badRequest(res, 'from is required');
+  if (!to || typeof to !== 'string') return badRequest(res, 'to is required');
+  if (typeof body !== 'string' || body.length === 0) {
+    return badRequest(res, 'body is required');
+  }
+  try {
+    res.json({
+      schedule: bus.createSchedule({ from, to, subject, body, every_seconds }),
+    });
+  } catch (err) {
+    if (!handleBusError(res, err)) throw err;
+  }
+});
+
+app.patch('/api/schedules/:id', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) return badRequest(res, 'invalid id');
+  const { enabled } = req.body || {};
+  if (typeof enabled !== 'boolean') return badRequest(res, 'enabled must be a boolean');
+  try {
+    res.json({ schedule: bus.setScheduleEnabled(id, enabled) });
+  } catch (err) {
+    if (!handleBusError(res, err)) throw err;
+  }
+});
+
+app.delete('/api/schedules/:id', (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  if (!Number.isInteger(id)) return badRequest(res, 'invalid id');
+  try {
+    res.json(bus.deleteSchedule(id));
+  } catch (err) {
+    if (!handleBusError(res, err)) throw err;
+  }
+});
+
 // SSE stream for the GUI.
 app.get('/api/events', (req, res) => {
   sse.attach(req, res);
@@ -175,10 +218,15 @@ const server = app.listen(PORT, HOST, () => {
   console.log(`agent-bus listening on http://${HOST}:${PORT}`);
   console.log(`  GUI:      http://${HOST}:${PORT}/`);
   console.log(`  MCP:      http://${HOST}:${PORT}/mcp`);
+  if (bus.startScheduler()) {
+    const active = bus.schedules().filter((s) => s.enabled).length;
+    console.log(`  Scheduler: on (${active} active schedule${active === 1 ? '' : 's'})`);
+  }
 });
 
 function shutdown(signal) {
   console.log(`\n${signal} received, shutting down...`);
+  bus.stopScheduler();
   sse.closeAll();
   server.close(async () => {
     try {

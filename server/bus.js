@@ -6,7 +6,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { db, stmts, historyQuery } from './db.js';
-import { wake, isEnabled as wakeEnabled } from './opencode-wake.js';
+import { wake as opencodeWake, isEnabled as opencodeWakeEnabled } from './opencode-wake.js';
+import { wake as kiloWake, isEnabled as kiloWakeEnabled } from './kilo-wake.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -120,12 +121,12 @@ export function register({ name, app, role, wake_session_id }) {
   const a = String(app ?? '').trim() || 'other';
   const ts = now();
   stmts.insertSession.run(n, a, role ?? null, ts, ts);
-  // Wake: only opencode-app sessions can be woken, and only when requested.
+  // Wake: only opencode/kilo-app sessions can be woken, and only when requested.
   // (MCP callers resolve explicit wake_session_id vs _meta before calling us.)
   const wakeRef =
     typeof wake_session_id === 'string' ? wake_session_id.trim() : '';
-  if (wakeRef && a === 'opencode') {
-    stmts.setWake.run('opencode', wakeRef, n);
+  if (wakeRef && (a === 'opencode' || a === 'kilo')) {
+    stmts.setWake.run(a, wakeRef, n);
   }
   const row = stmts.getSessionByName.get(n);
   const session = serializeSession(row);
@@ -134,21 +135,24 @@ export function register({ name, app, role, wake_session_id }) {
 }
 
 /**
- * Auto-capture: record the OpenCode session id a bus session was last called
+ * Auto-capture: record the agent session id a bus session was last called
  * from (from MCP request _meta["ai.opencode/sessionID"]). Only applies to
- * sessions registered with app === 'opencode'; no-op otherwise.
+ * sessions registered with app === 'opencode' or app === 'kilo'; no-op
+ * otherwise. The wake_type mirrors the session's own app so maybeWake()
+ * dispatches to the matching wake module — a 'kilo' session must never end up
+ * with wake_type='opencode' (it would be prompted on the wrong endpoint).
  */
-export function autoSetWake(busSessionName, opencodeSessionId) {
-  if (typeof opencodeSessionId !== 'string' || !opencodeSessionId.trim()) {
+export function autoSetWake(busSessionName, agentSessionId) {
+  if (typeof agentSessionId !== 'string' || !agentSessionId.trim()) {
     return false;
   }
   const n = String(busSessionName ?? '').trim();
   if (!n) return false;
   const row = stmts.getSessionByName.get(n);
-  if (!row || row.app !== 'opencode') return false;
-  const ref = opencodeSessionId.trim();
-  if (row.wake_type === 'opencode' && row.wake_ref === ref) return false;
-  stmts.setWake.run('opencode', ref, n);
+  if (!row || (row.app !== 'opencode' && row.app !== 'kilo')) return false;
+  const ref = agentSessionId.trim();
+  if (row.wake_type === row.app && row.wake_ref === ref) return false;
+  stmts.setWake.run(row.app, ref, n);
   emitter('session', {
     session: serializeSession(stmts.getSessionByName.get(n)),
   });
@@ -188,12 +192,23 @@ export function send({ from, to, subject, body }) {
   return message;
 }
 
-// Wake the target's OpenCode session so it starts a real turn and reads its
-// inbox. Never throws; result is logged.
+// Wake the target's OpenCode or Kilo Code session so it starts a real turn and
+// reads its inbox. Never throws; result is logged.
 function maybeWake(target, from, subject, to) {
-  if (!target || target.wake_type !== 'opencode' || !target.wake_ref) return;
+  if (!target || (target.wake_type !== 'opencode' && target.wake_type !== 'kilo') || !target.wake_ref) return;
   const ref = target.wake_ref;
-  if (!wakeEnabled()) {
+
+  if (target.wake_type === 'opencode') {
+    maybeWakeOpencode(target, from, subject, to, ref);
+    return;
+  }
+  if (target.wake_type === 'kilo') {
+    maybeWakeKilo(target, from, subject, to, ref);
+  }
+}
+
+function maybeWakeOpencode(target, from, subject, to, ref) {
+  if (!opencodeWakeEnabled()) {
     console.log(`[agent-bus] wake skipped (${to}): OPENCODE_WAKE=0`);
     return;
   }
@@ -202,7 +217,7 @@ function maybeWake(target, from, subject, to) {
     `${subject ? ` ("${subject}")` : ''}. ` +
     `Read your inbox with bus_inbox (session: "${to}"), act on it, and reply with bus_send.`;
   Promise.resolve()
-    .then(() => wake(ref, text))
+    .then(() => opencodeWake(ref, text))
     .then((r) => {
       if (r && r.ok) {
         console.log(
@@ -218,6 +233,38 @@ function maybeWake(target, from, subject, to) {
     .catch((err) => {
       console.warn(
         `[agent-bus] wake failed → opencode session ${ref} for ${to}: ${
+          (err && err.message) || err
+        } (message still delivered)`
+      );
+    });
+}
+
+function maybeWakeKilo(target, from, subject, to, ref) {
+  if (!kiloWakeEnabled()) {
+    console.log(`[agent-bus] wake skipped (${to}): KILO_WAKE=0`);
+    return;
+  }
+  const text =
+    `Agent bus: new message from ${from}` +
+    `${subject ? ` ("${subject}")` : ''}. ` +
+    `Read your inbox with bus_inbox (session: "${to}"), act on it, and reply with bus_send.`;
+  Promise.resolve()
+    .then(() => kiloWake(ref, text))
+    .then((r) => {
+      if (r && r.ok) {
+        console.log(
+          `[agent-bus] wake ok → kilo session ${ref} (HTTP ${r.status}) for ${to}`
+        );
+      } else {
+        const reason = r ? r.status : 'unknown';
+        console.warn(
+          `[agent-bus] wake failed → kilo session ${ref} for ${to}: ${reason} (message still delivered)`
+        );
+      }
+    })
+    .catch((err) => {
+      console.warn(
+        `[agent-bus] wake failed → kilo session ${ref} for ${to}: ${
           (err && err.message) || err
         } (message still delivered)`
       );
@@ -314,6 +361,138 @@ export function history({
     off
   );
   return { messages: messages.map(serializeMessage), total };
+}
+
+// ---------------------------------------------------------------------------
+// schedules: recurring pings between sessions (the "check in on me" feature).
+// A due schedule is delivered through send(), so it broadcasts over SSE and
+// wakes the target exactly like a message an agent sent by hand.
+// ---------------------------------------------------------------------------
+export const MIN_SCHEDULE_INTERVAL_S = 10; // floor: a 1s ping would never let an agent finish a turn
+export const MAX_SCHEDULE_INTERVAL_S = 60 * 60 * 24 * 30; // 30 days
+
+function serializeSchedule(row) {
+  return {
+    id: row.id,
+    from: row.from_session,
+    to: row.to_session,
+    subject: row.subject ?? null,
+    body: row.body,
+    every_seconds: row.interval_s,
+    next_at: row.next_at,
+    last_fired_at: row.last_fired_at ?? null,
+    fire_count: row.fire_count,
+    enabled: !!row.enabled,
+    created_at: row.created_at,
+  };
+}
+
+/** Create a recurring ping. Throws BusError on validation failure. */
+export function createSchedule({ from, to, subject, body, every_seconds }) {
+  const f = String(from ?? '').trim();
+  const t = String(to ?? '').trim();
+  if (!f) throw new BusError(400, 'from is required');
+  if (!t) throw new BusError(400, 'to is required');
+  if (!stmts.getSessionByName.get(f)) throw new BusError(404, `unknown session: ${f}`);
+  if (!stmts.getSessionByName.get(t)) throw new BusError(404, `unknown session: ${t}`);
+  if (typeof body !== 'string' || !body.trim()) {
+    throw new BusError(400, 'body is required');
+  }
+  const interval = Number.parseInt(every_seconds, 10);
+  if (!Number.isInteger(interval)) {
+    throw new BusError(400, 'every_seconds is required (integer seconds)');
+  }
+  if (interval < MIN_SCHEDULE_INTERVAL_S) {
+    throw new BusError(400, `every_seconds must be >= ${MIN_SCHEDULE_INTERVAL_S}`);
+  }
+  if (interval > MAX_SCHEDULE_INTERVAL_S) {
+    throw new BusError(400, `every_seconds must be <= ${MAX_SCHEDULE_INTERVAL_S}`);
+  }
+  const ts = now();
+  const nextAt = new Date(Date.now() + interval * 1000).toISOString();
+  const info = stmts.insertSchedule.run(f, t, subject ?? null, body, interval, nextAt, ts);
+  const schedule = serializeSchedule(stmts.getScheduleById.get(info.lastInsertRowid));
+  emitter('schedule', { schedule, action: 'create' });
+  return schedule;
+}
+
+export function schedules() {
+  return stmts.allSchedules.all().map(serializeSchedule);
+}
+
+export function getSchedule(id) {
+  const row = stmts.getScheduleById.get(id);
+  return row ? serializeSchedule(row) : null;
+}
+
+/** Pause (enabled=false) or resume (enabled=true) a schedule. */
+export function setScheduleEnabled(id, enabled) {
+  const row = stmts.getScheduleById.get(id);
+  if (!row) throw new BusError(404, `unknown schedule: ${id}`);
+  stmts.setScheduleEnabled.run(enabled ? 1 : 0, id);
+  const schedule = serializeSchedule(stmts.getScheduleById.get(id));
+  emitter('schedule', { schedule, action: 'update' });
+  return schedule;
+}
+
+export function deleteSchedule(id) {
+  const row = stmts.getScheduleById.get(id);
+  if (!row) throw new BusError(404, `unknown schedule: ${id}`);
+  stmts.deleteScheduleById.run(id);
+  emitter('schedule', { schedule: serializeSchedule(row), action: 'delete' });
+  return { deleted: true, id };
+}
+
+/**
+ * Fire every schedule whose next_at has arrived. Returns how many fired.
+ * Never throws: a schedule whose delivery fails is disabled rather than
+ * retried forever (which would log-spam every tick).
+ */
+export function tickSchedules() {
+  const due = stmts.dueSchedules.all(now());
+  for (const row of due) {
+    try {
+      send({
+        from: row.from_session,
+        to: row.to_session,
+        subject: row.subject,
+        body: row.body,
+      });
+      // Schedule from "now", not from next_at: a daemon that was down for a
+      // while fires once on wake instead of replaying every missed interval.
+      const nextAt = new Date(Date.now() + row.interval_s * 1000).toISOString();
+      stmts.scheduleFired.run(now(), nextAt, row.id);
+    } catch (err) {
+      stmts.setScheduleEnabled.run(0, row.id);
+      console.warn(
+        `[agent-bus] schedule #${row.id} disabled: ${err?.message || err}`
+      );
+    }
+  }
+  return due.length;
+}
+
+let schedulerTimer = null;
+
+/** Start the schedule ticker (idempotent). unref()'d so it never holds the process open. */
+export function startScheduler(intervalMs = 1000) {
+  if (schedulerTimer) return false;
+  schedulerTimer = setInterval(() => {
+    try {
+      tickSchedules();
+    } catch (err) {
+      console.warn(`[agent-bus] schedule tick failed: ${err?.message || err}`);
+    }
+  }, intervalMs);
+  schedulerTimer.unref?.();
+  return true;
+}
+
+export function stopScheduler() {
+  if (!schedulerTimer) return false;
+  clearInterval(schedulerTimer);
+  schedulerTimer = null;
+  return true;
 }
 
 // ---------------------------------------------------------------------------

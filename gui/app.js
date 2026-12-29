@@ -26,11 +26,12 @@ const COUNTS_TTL_MS = 15000;   // min gap between per-session count fetches
 
 /* ------------------------------ state ----------------------------- */
 const state = {
-  view: 'live',                // live | history | sessions
+  view: 'live',                // live | history | sessions | schedules
   sse: 'connecting',           // connecting | connected | reconnecting
   healthOk: null,              // null = not checked yet
   stats: null,                 // /api/stats payload
   sessions: [],                // Session[]
+  schedules: [],               // Schedule[]
   live: [],                    // live-feed buffer, newest first
   unread: null,                // unread count for the focus session
   selectedSession: '',         // focus session ('' = all)
@@ -157,6 +158,40 @@ function statusBadge(status) {
   return el('span', 'badge status-' + status, status);
 }
 
+/** 60 -> "1m", 90 -> "1m 30s", 3600 -> "1h". */
+function fmtInterval(seconds) {
+  const s = Number(seconds) || 0;
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem ? `${m}m ${rem}s` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const mRem = m % 60;
+  if (h < 24) return mRem ? `${h}h ${mRem}m` : `${h}h`;
+  const d = Math.floor(h / 24);
+  const hRem = h % 24;
+  return hRem ? `${d}d ${hRem}h` : `${d}d`;
+}
+
+/** Countdown to a future ISO instant: "in 42s", "overdue". */
+function fmtIn(iso) {
+  const t = Date.parse(iso);
+  if (isNaN(t)) return '—';
+  const delta = Math.round((t - Date.now()) / 1000);
+  if (delta <= 0) return 'due now';
+  if (delta < 60) return 'in ' + delta + 's';
+  const m = Math.round(delta / 60);
+  if (m < 60) return 'in ' + m + 'm';
+  const h = Math.round(m / 60);
+  if (h < 48) return 'in ' + h + 'h';
+  return 'in ' + Math.round(h / 24) + 'd';
+}
+
+function scheduleBadge(schedule) {
+  const on = schedule.enabled === 1 || schedule.enabled === true;
+  return el('span', 'badge ' + (on ? 'online' : 'offline'), on ? 'active' : 'paused');
+}
+
 /* --------------------------- error banner -------------------------- */
 function showError(key, message) {
   state.errorKey = key;
@@ -207,6 +242,32 @@ async function tryApi(path, opts) {
   }
 }
 
+/** Fetch with a method + JSON body (PATCH/DELETE for schedules). */
+async function apiSend(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    cache: 'no-store',
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + method + ' ' + path);
+  return res.json();
+}
+
+/** tryApi() for writes: never throws, surfaces the banner, returns null on failure. */
+async function trySend(method, path, body, opts) {
+  opts = opts || {};
+  try {
+    const data = await apiSend(method, path, body);
+    clearError(requestKey(path, opts));
+    return data;
+  } catch (err) {
+    console.warn('[gui] write failed:', method, path, err);
+    if (!opts.quiet) showError(requestKey(path, opts), String((err && err.message) || err));
+    return null;
+  }
+}
+
 /* =========================== data refreshers ======================= */
 
 async function refreshStats() {
@@ -223,6 +284,13 @@ async function refreshSessions() {
   state.sessions = list;
   syncSessionUI();
   if (changed) lastCountsAt = 0; // force a count refresh next time
+}
+
+async function refreshSchedules() {
+  const data = await tryApi('/api/schedules', { key: '/api/schedules' });
+  if (!data) return;
+  state.schedules = Array.isArray(data.schedules) ? data.schedules : [];
+  renderSchedulesView();
 }
 
 /** Health drives the red/green/yellow dot; runs every 5s regardless of SSE. */
@@ -246,6 +314,7 @@ async function refreshHealth() {
   // keep relative "last seen" labels honest
   if (state.view === 'live') renderLiveSessions();
   if (state.view === 'sessions') renderSessionsView();
+  if (state.view === 'schedules') renderSchedulesView(); // countdown to next fire
 }
 
 /** Unread = messages addressed to the focus session that are still pending. */
@@ -412,6 +481,7 @@ function handleServerEvent(type, data) {
       if (data.stats) updateStats(data.stats);
       refreshStats();
       refreshSessions();
+      refreshSchedules();
       seedLive();
       refreshUnread();
       renderHealth();
@@ -431,6 +501,13 @@ function handleServerEvent(type, data) {
       if (Array.isArray(data.online)) applyOnlineList(data.online);
       syncSessionUI();
       refreshUnread();
+      break;
+    case 'schedule':
+      if (data.schedule) {
+        if (data.action === 'delete') removeSchedule(data.schedule.id);
+        else upsertSchedule(data.schedule);
+        if (state.view === 'schedules') renderSchedulesView();
+      }
       break;
     default:
       break; // unknown event types are ignored for forward compatibility
@@ -832,6 +909,82 @@ function renderSessionsView() {
   }
 }
 
+/* ------------------------------ schedules -------------------------- */
+function upsertSchedule(schedule) {
+  const i = state.schedules.findIndex((s) => s.id === schedule.id);
+  if (i >= 0) state.schedules[i] = schedule;
+  else state.schedules.push(schedule);
+  state.schedules.sort((a, b) => a.id - b.id);
+}
+
+function removeSchedule(id) {
+  state.schedules = state.schedules.filter((s) => s.id !== id);
+}
+
+function renderSchedulesView() {
+  const body = $('#schedules-body');
+  if (!body) return;
+  body.textContent = '';
+  const list = state.schedules;
+  const active = list.filter((s) => s.enabled === 1 || s.enabled === true).length;
+  $('#schedules-empty').hidden = list.length > 0;
+  $('#schedules-hint').textContent = list.length
+    ? `${list.length} total · ${active} active`
+    : '';
+
+  for (const s of list) {
+    const tr = el('tr');
+    tr.appendChild(el('td', 'num-col', String(s.id)));
+    tr.appendChild(el('td', 'mono strong', s.from));
+    tr.appendChild(el('td', 'mono strong', s.to));
+    tr.appendChild(el('td', null, truncate(s.subject || '—', 26)));
+    tr.appendChild(el('td', 'mono', fmtInterval(s.every_seconds)));
+    tr.appendChild(el('td', 'dim', fmtIn(s.next_at)));
+    tr.appendChild(el('td', 'num-col', String(s.fire_count)));
+
+    const statusCell = el('td');
+    statusCell.appendChild(scheduleBadge(s));
+    tr.appendChild(statusCell);
+
+    const actions = el('td');
+    const on = s.enabled === 1 || s.enabled === true;
+    actions.appendChild(actionButton(on ? 'pause' : 'resume', s.id));
+    actions.appendChild(document.createTextNode(' '));
+    actions.appendChild(actionButton('delete', s.id));
+    tr.appendChild(actions);
+
+    body.appendChild(tr);
+  }
+}
+
+function actionButton(act, id) {
+  const btn = el('button', 'mini', act);
+  btn.type = 'button';
+  btn.dataset.act = act;
+  btn.dataset.id = String(id);
+  return btn;
+}
+
+/** Pause / resume / delete a schedule, then re-render from the response. */
+async function scheduleAction(id, act) {
+  if (!Number.isInteger(id)) return;
+  if (act === 'delete') {
+    const data = await trySend('DELETE', '/api/schedules/' + id, undefined, { key: '/api/schedules' });
+    if (!data) return;
+    removeSchedule(id);
+  } else {
+    const data = await trySend(
+      'PATCH',
+      '/api/schedules/' + id,
+      { enabled: act === 'resume' },
+      { key: '/api/schedules' }
+    );
+    if (!data || !data.schedule) return;
+    upsertSchedule(data.schedule);
+  }
+  renderSchedulesView();
+}
+
 /* --------------------------- session selects ----------------------- */
 function syncSessionUI() {
   fillSessionSelect($('#selected-session'), '— all sessions —');
@@ -898,7 +1051,7 @@ function setView(name) {
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-selected', String(active));
   });
-  ['live', 'history', 'sessions'].forEach((v) => {
+  ['live', 'history', 'sessions', 'schedules'].forEach((v) => {
     $('#view-' + v).hidden = v !== name;
   });
 
@@ -907,6 +1060,9 @@ function setView(name) {
   } else if (name === 'sessions') {
     renderSessionsView();
     refreshSessionCounts(true);
+  } else if (name === 'schedules') {
+    renderSchedulesView();
+    refreshSchedules(); // always fetch fresh when the tab is opened
   } else {
     renderLiveFeed();
     renderLiveSessions();
@@ -950,6 +1106,13 @@ function wireUi() {
   });
   $('#load-more').addEventListener('click', () => loadHistory(true));
 
+  // schedule actions (delegated: rows are re-rendered on every SSE event)
+  $('#schedules-body').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    scheduleAction(Number.parseInt(btn.dataset.id, 10), btn.dataset.act);
+  });
+
   // conversation selectors
   $('#conv-a').addEventListener('change', loadConversation);
   $('#conv-b').addEventListener('change', loadConversation);
@@ -987,6 +1150,7 @@ function init() {
 
   refreshStats();
   refreshSessions();
+  refreshSchedules();
   seedLive();
   refreshUnread();
 

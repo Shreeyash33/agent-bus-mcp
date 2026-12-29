@@ -32,6 +32,12 @@ export function isEnabled() {
   return process.env.OPENCODE_WAKE !== '0';
 }
 
+/** Delivery mode for OpenCode wakes: 'queue' (default) or 'steer'. */
+export function wakeMode() {
+  const m = String(process.env.OPENCODE_WAKE_MODE || 'queue').toLowerCase();
+  return m === 'steer' ? 'steer' : 'queue';
+}
+
 // --- discovery helpers ------------------------------------------------------
 
 /** Parse `netstat -ano` output → [{ port, pid }] for 127.0.0.1 LISTENING rows. */
@@ -188,8 +194,10 @@ export async function wake(openCodeSessionId, text) {
           'Content-Type': 'application/json',
           ...(auth ? { Authorization: auth } : {}),
         },
-        body: JSON.stringify({ text }),
-        signal: AbortSignal.timeout(WAKE_TIMEOUT_MS),
+         // `delivery` mode is configurable via OPENCODE_WAKE_MODE (queue|steer),
+         // defaulting to queue so a busy agent is never interrupted.
+         body: JSON.stringify({ text, delivery: wakeMode() }),
+         signal: AbortSignal.timeout(WAKE_TIMEOUT_MS),
       }
     );
     return { ok: res.ok, status: res.status };

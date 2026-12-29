@@ -217,6 +217,75 @@ function createServer() {
     }
   );
 
+  server.registerTool(
+    'bus_schedule',
+    {
+      description:
+        'Manage recurring progress pings between sessions. A due schedule sends a normal bus ' +
+        'message, so the target is woken and replies exactly as if it were messaged by hand. ' +
+        'Use this to check in on another agent on an interval without the user intervening.',
+      inputSchema: {
+        action: z
+          .enum(['create', 'list', 'pause', 'resume', 'delete'])
+          .describe('create | list | pause | resume | delete'),
+        from: z.string().optional().describe('Sender session name (create)'),
+        to: z.string().optional().describe('Target session name (create)'),
+        subject: z.string().optional().describe('Optional subject line (create)'),
+        body: z.string().optional().describe('Message body sent each interval (create)'),
+        every_seconds: z
+          .number()
+          .int()
+          .optional()
+          .describe(`Seconds between pings, minimum ${bus.MIN_SCHEDULE_INTERVAL_S} (create)`),
+        id: z
+          .number()
+          .int()
+          .optional()
+          .describe('Schedule id, required for pause / resume / delete'),
+      },
+    },
+    async (args, extra) => {
+      try {
+        const id = () => {
+          const n = Number.parseInt(args.id, 10);
+          if (!Number.isInteger(n)) {
+            throw new bus.BusError(400, 'id is required for this action');
+          }
+          return n;
+        };
+        // Keep the calling agent attached to its own bus session for every action.
+        const own = args.action === 'create' ? args.from : null;
+        if (own) {
+          bindTransport(extra, own);
+          autoWake(extra, own);
+        } else {
+          const existing = bus.getSchedule(Number.parseInt(args.id, 10));
+          if (existing) {
+            bindTransport(extra, existing.from);
+            autoWake(extra, existing.from);
+          }
+        }
+
+        switch (args.action) {
+          case 'create':
+            return json({ schedule: bus.createSchedule(args) });
+          case 'list':
+            return json({ schedules: bus.schedules() });
+          case 'pause':
+            return json({ schedule: bus.setScheduleEnabled(id(), false) });
+          case 'resume':
+            return json({ schedule: bus.setScheduleEnabled(id(), true) });
+          case 'delete':
+            return json(bus.deleteSchedule(id()));
+          default:
+            throw new bus.BusError(400, `invalid action: ${args.action}`);
+        }
+      } catch (err) {
+        return toolError(err);
+      }
+    }
+  );
+
   return server;
 }
 

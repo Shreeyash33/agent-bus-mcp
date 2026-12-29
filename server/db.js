@@ -46,6 +46,22 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS idx_messages_to_session ON messages(to_session);
 CREATE INDEX IF NOT EXISTS idx_messages_from_session ON messages(from_session);
 CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
+
+CREATE TABLE IF NOT EXISTS schedules (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_session  TEXT NOT NULL,
+  to_session    TEXT NOT NULL,
+  subject       TEXT,
+  body          TEXT NOT NULL,
+  interval_s    INTEGER NOT NULL,
+  next_at       TEXT NOT NULL,
+  last_fired_at TEXT,
+  fire_count    INTEGER NOT NULL DEFAULT 0,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  created_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_at);
 `);
 
 // Additive migration: wake columns on sessions (PRAGMA-guarded so re-runs are
@@ -117,6 +133,26 @@ const stmts = {
   messagesByApp: db.prepare(
     `SELECT from_app AS app, COUNT(*) AS n FROM messages GROUP BY from_app`
   ),
+
+  // schedules (periodic progress pings)
+  insertSchedule: db.prepare(
+    `INSERT INTO schedules (from_session, to_session, subject, body, interval_s, next_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ),
+  allSchedules: db.prepare(`SELECT * FROM schedules ORDER BY id ASC`),
+  getScheduleById: db.prepare(`SELECT * FROM schedules WHERE id = ?`),
+  dueSchedules: db.prepare(
+    `SELECT * FROM schedules
+      WHERE enabled = 1 AND next_at <= ?
+      ORDER BY next_at ASC, id ASC`
+  ),
+  scheduleFired: db.prepare(
+    `UPDATE schedules
+        SET last_fired_at = ?, next_at = ?, fire_count = fire_count + 1
+      WHERE id = ?`
+  ),
+  setScheduleEnabled: db.prepare(`UPDATE schedules SET enabled = ? WHERE id = ?`),
+  deleteScheduleById: db.prepare(`DELETE FROM schedules WHERE id = ?`),
 };
 
 // History query: builds WHERE clause + params from optional filters.
